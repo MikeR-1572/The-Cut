@@ -21,8 +21,9 @@ const stud = require('./stud');
 const pickcard = require('./pickcard'); // NEW 13.0
 const vying = require('./vying'); // NEW 13.0
 const nopeek = require('./nopeek'); // NEW 13.2
+const guts = require('./guts'); // NEW 13.3
 
-const PROFILE_TABLES = { draw, holdem, stud, pickcard, vying, nopeek };
+const PROFILE_TABLES = { draw, holdem, stud, pickcard, vying, nopeek, guts };
 
 function getProfileTable(profile) {
   return PROFILE_TABLES[profile];

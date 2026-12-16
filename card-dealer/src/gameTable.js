@@ -282,6 +282,14 @@ class GameTable {
     this._pendingHighHandId = null; // becomes highHandPlayerId when the Dealer opens betting
     this._revealResume = false; // a Reject re-enters Reveal for the same revealer, not a new one
 
+    // NEW 13.3 (the-cut-spec_v13-3.md Part C, plus Mike's Dec 16 answers):
+    // Guts game state. A "game" of Guts spans one or more hands, from
+    // Start / Same Game until CycleComplete.
+    this._gutsInGame = new Set(); // ids qualified for the game's first hand -- nobody else joins mid-game
+    this.gutsCoveragePot = null; // the pot each player had to be able to match, this hand
+    this.gutsLosers = []; // [{ playerId, name, match }] -- matched at claim approval, shown in the banner
+    this._gutsAwaitingNewHand = false; // a claim with losers was approved: wait at Showdown for New Hand
+
     // NEW 10.3 (the-cut-spec_v10-3.md Part A §2): the most recent
     // pre-current-hand bank snapshot (chips/totalBuyIn per player id),
     // for Function 2 (Restore Player Stacks). Re-taken fresh every time
@@ -1139,6 +1147,10 @@ class GameTable {
    * people remembering to keep two copies in sync.
    */
   _canBuyChips(player) {
+    // NEW 13.3 (Mike, Dec 16): no chips bought mid-game for use in that
+    // game. A player still in a game of Guts can't buy until it ends; a
+    // player out of it (couldn't cover, or not in it at all) can.
+    if (this.profile === 'guts' && !this.idle) return !this._gutsStillInGame(player);
     if (this._isPending(player)) return false;
     if (this.handPhase === 'RequestAntes' && (player.oweAnte > 0 || (player.totalContributedThisHand || 0) > 0)) {
       return false;
@@ -1220,6 +1232,11 @@ class GameTable {
    */
   _claimWindowOpen() {
     if (this.pendingClaim) return false;
+    // NEW 13.3 (C.6): once a Guts claim with losers is approved, the pot
+    // holds the matches for the next hand -- nothing to claim until then.
+    if (this.profile === 'guts' && this._gutsAwaitingNewHand) return false;
+    // ...and when nobody declared In there's nobody to claim (New Hand instead).
+    if (this.profile === 'guts' && this._currentClaimEligiblePlayerIds().length === 0) return false;
     const potAmount = Array.isArray(this.pots) && this.pots.length > 0 ? this._currentClaimablePot()?.amount : this.pot;
     if (!potAmount || potAmount <= 0) return false;
     if (!isPhaseGated(this.profile)) return true;
@@ -1309,6 +1326,47 @@ class GameTable {
         }
         this._completeCycleWithoutClaim();
       }
+    }
+  }
+
+  /**
+   * NEW 13.3 (Part A.2): is play stopped until the Dealer clicks something?
+   * Keyed by profile and phase, exactly per the spec's table. Optional
+   * Dealer actions (Pass the Buck, Rabbit Hunt, Show All, Misdeal, Kill
+   * Hand, Reject, No Peek's Select Opening Bettor override) never count;
+   * neither do antes (even a stuck one), player turns, declarations or
+   * claiming. The client starts its 10-second timer from this value.
+   */
+  _waitingOnDealer() {
+    const dealer = this.getDealer();
+    if (!dealer) return false;
+    if (this.pendingClaim) return this.pendingClaim.approverId === dealer.id;
+    if (this._pendingDealInterrupt) return false; // a player's Pay/Buy decision
+    const phase = this.handPhase;
+    if (phase === 'PreGame' || phase === 'CycleComplete') return true;
+    const bettingClosed = !this.bettingOpen;
+    switch (this.profile) {
+      case 'draw':
+        return phase === 'OpeningDeal' || phase === 'DrawPhase' || ((phase === 'FirstBetting' || phase === 'SecondBetting') && bettingClosed);
+      case 'holdem':
+        return (
+          ['PreFlop', 'Flop', 'Turn', 'River'].includes(phase) ||
+          (['PreFlopBetting', 'FlopBetting', 'TurnBetting', 'RiverBetting'].includes(phase) && bettingClosed)
+        );
+      case 'stud':
+        return /^Street[A-E]$/.test(phase) || (/^Street[A-E]Betting$/.test(phase) && bettingClosed);
+      case 'vying':
+        return (
+          phase === 'OpeningDeal' ||
+          ((phase === 'InitialBetting' || phase === 'DrawBetting') && bettingClosed) ||
+          (phase === 'DrawRound' && !this.drawRoundOpen)
+        );
+      case 'nopeek':
+        return phase === 'OpeningDeal' || (phase === 'RevealBetting' && bettingClosed);
+      case 'guts':
+        return phase === 'OpeningDeal' || (phase === 'Showdown' && this._gutsNewHandAvailable());
+      default:
+        return false; // pickcard: only between games and claim approval (handled above)
     }
   }
 
@@ -1438,6 +1496,90 @@ class GameTable {
     player.hand.push(card);
     this._advancePickTurn();
     return { ok: true };
+  }
+
+  // ---------------------------------------------------------------
+  // NEW 13.3: Guts (the-cut-spec_v13-3.md Part C, as clarified by Mike
+  // on Dec 16 -- see BUILD-NOTES-v13-3.md "Mike's answers")
+  // ---------------------------------------------------------------
+
+  /**
+   * The coverage rule (C.3): a player is dealt in only if they could match
+   * the pot if they lose.
+   *   First hand of a game: count the players who have at least the ante
+   *   (N). Each needs carried pot + (N + 1) x ante. Short players pay
+   *   nothing and are out for the whole game.
+   *   Later hands: losers' matches were already collected (at claim
+   *   approval), so the pot is known; each player still in the game needs
+   *   chips >= pot. Anyone who can't is out for the rest of the game
+   *   (Mike: "out of all subsequent hands for that game's cycle").
+   * Returns the number of qualifiers. Qualifiers are dealt in; only
+   * first-hand qualifiers owe anything (the Initial Ante).
+   */
+  _gutsAssignAntes(newGame) {
+    const ante = Number.isInteger(this.gameOptions?.anteAmount) ? this.gameOptions.anteAmount : 0;
+    if (newGame) {
+      for (const p of this.players) p.gutsNotCovered = false;
+      const candidates = this.players.filter((p) => !p.sittingOut && p.chips > 0);
+      const n = candidates.filter((p) => p.chips >= ante).length;
+      const required = this.pot + (n + 1) * ante;
+      const qualifiers = candidates.filter((p) => p.chips >= required);
+      for (const p of candidates) if (!qualifiers.includes(p)) p.gutsNotCovered = true;
+      for (const p of qualifiers) p.oweAnte = ante;
+      this._gutsInGame = new Set(qualifiers.map((p) => p.id));
+      this.gutsCoveragePot = this.pot + qualifiers.length * ante;
+      return qualifiers.length;
+    }
+    const required = this.pot;
+    let count = 0;
+    for (const p of this.players) {
+      if (!this._gutsInGame.has(p.id) || p.gutsNotCovered || p.sittingOut) continue;
+      if (p.chips >= required) count += 1;
+      else p.gutsNotCovered = true;
+    }
+    this.gutsCoveragePot = this.pot;
+    return count;
+  }
+
+  /** Dealt into this Guts hand: in the game, still covering, not sitting out. */
+  _gutsQualifiedForHand(player) {
+    return this._gutsInGame.has(player.id) && !player.gutsNotCovered && !player.sittingOut;
+  }
+
+  /** In a Guts game in progress (dealt into its first hand) and not yet out of it -- such a player can't buy chips (Mike, Dec 16). */
+  _gutsStillInGame(player) {
+    return this.profile === 'guts' && !this.idle && this._gutsInGame.has(player.id) && !player.gutsNotCovered;
+  }
+
+  /** New Hand's only two moments in Guts (C.6): a claim with losers was approved, or nobody declared In. */
+  _gutsNewHandAvailable() {
+    if (this.profile !== 'guts' || this.handPhase !== 'Showdown' || this.pendingClaim) return false;
+    if (this._gutsAwaitingNewHand) return true;
+    return !this.players.some((p) => p.declaration === 'in');
+  }
+
+  /**
+   * Losers (C.6): every player who declared In and received nothing from
+   * the approved claim. Keyed on the In declaration, not on `folded`, so
+   * an In player who sits out, leaves or times out after the cards are
+   * shown still owes the match. Each loser matches the WHOLE pot as it
+   * stood when the claim was made (Mike: still $13 on a $6/$6/$1-carry
+   * split), taken from their chips at once so it's secured (Mike, Dec 16).
+   * Returns true when the game goes on (there were losers).
+   */
+  _gutsSettleLosers(potAtClaim, allocations) {
+    const winners = new Set(allocations.filter((a) => a.amount > 0).map((a) => a.playerId));
+    const losers = this.players.filter((p) => p.declaration === 'in' && !winners.has(p.id));
+    this.gutsLosers = [];
+    if (losers.length === 0) return false;
+    for (const p of losers) {
+      const match = Math.min(potAtClaim, p.chips); // the coverage rule guarantees chips >= pot; the min is only a safety net
+      p.chips -= match;
+      this.pot += match;
+      this.gutsLosers.push({ playerId: p.id, name: p.name, match });
+    }
+    this._gutsAwaitingNewHand = true;
+    return true;
   }
 
   // ---------------------------------------------------------------
@@ -1821,6 +1963,12 @@ class GameTable {
       if (!turn || !this._isHandParticipant(turn)) this._advancePickTurn();
       return;
     }
+    // NEW 13.3 (C.5): a participant who sits out, leaves or times out
+    // during the Guts declaration counts as Out (no longer a participant).
+    if (this.profile === 'guts') {
+      if (this.handPhase === 'Declare') this._maybeAdvanceFromDeclare();
+      return;
+    }
     if (this.profile !== 'vying') return;
     if (this.handPhase === 'InitialReveal') {
       this._maybeFinishInitialReveal();
@@ -1887,7 +2035,11 @@ class GameTable {
    * true from PreGame/CycleComplete (a genuine new Cycle), false via New
    * Hand (the same Cycle continuing, already-folded players stay out).
    */
-  _enterRequestAntes(clearFolded) {
+  _enterRequestAntes(clearFolded, { newGame = clearFolded } = {}) {
+    // CHANGED 13.3 (Part C.4): Guts clears folds on EVERY hand (Out lasts
+    // one hand only) but its game -- and so the Restore Stacks snapshot --
+    // starts only at Start / Same Game. `newGame` carries that second
+    // concern separately; for every other game it equals clearFolded, as before.
     this._performFullReset({ clearFolded });
     // FIXED 11.2 (Fix 1): the 10.3-era comment below was correct at the
     // time it was written -- every call here WAS a genuinely new hand
@@ -1903,7 +2055,7 @@ class GameTable {
     // entry from PreGame/CycleComplete) -- the only point where the
     // total money in play is unambiguous. See restorePlayerStacks()'s
     // own updated comment for the restore-side half of this fix.
-    if (clearFolded) {
+    if (newGame) {
       this._preGameSnapshot = snapshotPlayers(this.players);
     }
     const dealer = this.getDealer();
@@ -1911,9 +2063,22 @@ class GameTable {
     // the current Dealer -- if a mid-cycle emergency handoff split is in
     // effect, a subsequent hand within the SAME cycle (ReAnteable games)
     // must still seed blinds/ante from the ORIGINAL Dealer's seat.
-    if (dealer) this._autoApplyAnte(this._positionAnchorId());
+    // CHANGED 13.3 (Part C.3): Guts assigns its own antes (the coverage rule).
+    // AUDIT 13.3: every other profile keeps _autoApplyAnte() unchanged.
+    let gutsQualifiers = null;
+    if (this.profile === 'guts') gutsQualifiers = this._gutsAssignAntes(newGame);
+    else if (dealer) this._autoApplyAnte(this._positionAnchorId());
     this.killHandConfirmPending = false; // NEW 8.2 -- safety net; the confirm/cancel pair should already have cleared this directly
     this._setHandPhase('RequestAntes');
+    // NEW 13.3 (C.3): fewer than 2 can cover -> the game ends, no claim,
+    // pot untouched (it carries to the next game). Nobody owes anything at
+    // this point (matches were collected at claim approval), so it ends at once.
+    if (gutsQualifiers !== null && gutsQualifiers < MIN_PLAYERS_TO_DEAL) {
+      for (const p of this.players) p.oweAnte = 0; // a lone first-hand qualifier owes nothing after all
+      this._queueAnnouncement(`Not enough players can cover the $${this.pot} pot \u2014 the game is over, and the pot carries to the next game.`);
+      this._completeCycleWithoutClaim();
+      return;
+    }
     // BUG FIX 9.1 (found while building refund-scenario test fixtures --
     // a genuine gap, not specific to 9.1's own feature work): if nobody
     // ends up owing anything at all (e.g. a Dealer sets smallBlind/
@@ -1977,7 +2142,7 @@ class GameTable {
 
   /** NEW 5.0: DiscardPhase -> DrawPhase once every active player has Discarded or Stood Pat. */
   _maybeAdvanceFromDiscardPhase() {
-    // AUDIT 13.0 (B.1): Draw-only; pickcard/vying have no DiscardPhase. AUDIT 13.2: nor does nopeek.
+    // AUDIT 13.0 (B.1): Draw-only; pickcard/vying have no DiscardPhase. AUDIT 13.2: nor does nopeek. AUDIT 13.3: nor guts.
     if (this.profile !== 'draw' || this.handPhase !== 'DiscardPhase') return;
     // CHANGED 10.1 (the-cut-spec_v10-1.md §8.2/§8.3 defect 3): routed
     // through _isHandParticipant() (dealt in, not folded, not sitting
@@ -2003,11 +2168,21 @@ class GameTable {
    */
   _maybeAdvanceFromDeclare() {
     // CHANGED 13.0 (spec D.2): vying (7-27/15-35) declares too. AUDIT 13.2: nopeek never declares (last player standing claims).
-    if ((this.profile !== 'stud' && this.profile !== 'vying') || this.handPhase !== 'Declare') return;
+    // CHANGED 13.3 (C.5): + guts.
+    if ((this.profile !== 'stud' && this.profile !== 'vying' && this.profile !== 'guts') || this.handPhase !== 'Declare') return;
     // CHANGED 10.1: see _maybeAdvanceFromDiscardPhase()'s matching
     // comment -- same fix, same reasoning (defect 3).
     const active = this.players.filter((p) => this._isHandParticipant(p));
     if (active.length > 0 && active.every((p) => p.declaration !== null)) {
+      // NEW 13.3 (C.5): when the last participant declares, every Out
+      // player folds for this hand (cards stay face down -- no Folded
+      // Hands option in Guts), and the table sees who is In.
+      if (this.profile === 'guts') {
+        for (const p of active) if (p.declaration === 'out') p.folded = true;
+        // C.5: anyone who declared In but then sat out, left or timed out
+        // before everyone had declared counts as Out (not a loser).
+        for (const p of this.players) if (p.declaration === 'in' && !this._isHandParticipant(p)) p.declaration = 'out';
+      }
       this._setHandPhase('Showdown');
     }
   }
@@ -2067,7 +2242,7 @@ class GameTable {
   _defaultFaceUpForPosition(position) {
     // AUDIT 13.0 (B.1): pickcard never deals; vying's Opening Deal is all
     // face down (spec D.2) -- both correctly fall through to `false`.
-    // AUDIT 13.2: nopeek deals all 7 face down too -- `false` is right.
+    // AUDIT 13.2: nopeek deals all 7 face down too -- `false` is right. AUDIT 13.3: Guts deals face down too.
     if (this.profile === 'stud' && Array.isArray(this.gameOptions?.pattern)) {
       const value = this.gameOptions.pattern[position];
       if (value === 'up') return true;
@@ -2165,6 +2340,14 @@ class GameTable {
     if (this.profile === 'pickcard') {
       return { ok: false, error: 'There is no deal in Pick-a-Card.' };
     }
+    // NEW 13.3 (C.4): Guts deals 2 or 3 (Number of Cards) face down, to
+    // the hand's qualifiers only (filtered below).
+    if (this.profile === 'guts') {
+      if (this.handPhase !== 'OpeningDeal') {
+        return { ok: false, error: 'Deal is only available during the Opening Deal phase.' };
+      }
+      cardsPerPlayer = this.gameOptions?.cardsPerPlayer === 3 ? 3 : 2;
+    }
     // NEW 13.2 (B.2/B.4): No Peek deals 7 each, all face down (hidden
     // from the owner too, via _redactedHand()); at most 7 players.
     if (this.profile === 'nopeek') {
@@ -2225,7 +2408,9 @@ class GameTable {
       // later-street case, `hand.length > 0` plus folded/sittingOut are
       // sufficient and correct on their own -- `chips > 0` is only
       // consulted for the initial-deal case, unchanged.
-      .filter((p) => p && !p.sittingOut && !p.folded && (isStudLaterStreet ? p.hand.length > 0 : p.chips > 0));
+      .filter((p) => p && !p.sittingOut && !p.folded && (isStudLaterStreet ? p.hand.length > 0 : p.chips > 0))
+      // NEW 13.3 (C.3): in Guts only the hand's qualifiers are dealt in.
+      .filter((p) => this.profile !== 'guts' || this._gutsQualifiedForHand(p));
     if (recipients.length < MIN_PLAYERS_TO_DEAL) {
       return { ok: false, error: `Need at least ${MIN_PLAYERS_TO_DEAL} active (not sitting out, not folded) players to deal.` };
     }
@@ -2600,6 +2785,9 @@ class GameTable {
       }
       this._bringInObligationId = null;
       this._setHandPhase(`Street${ctx.studLetter}Betting`);
+    } else if (ctx.profile === 'guts') {
+      // NEW 13.3 (C.4/C.5): the In/Out declaration starts automatically.
+      this._setHandPhase('Declare');
     } else if (ctx.profile === 'nopeek') {
       // NEW 13.2 (B.4): the 1st Reveal starts automatically after the deal.
       this._setHandPhase('Reveal');
@@ -2689,6 +2877,11 @@ class GameTable {
     this._revealsThisTurn = 0;
     this._pendingHighHandId = null;
     this._revealResume = false;
+    // NEW 13.3: Guts per-hand state (who's in the game, and who is out of
+    // it, last for the whole game and are set in _gutsAssignAntes()).
+    this.gutsLosers = [];
+    this._gutsAwaitingNewHand = false;
+    this.gutsCoveragePot = null;
     this.deck.push(...this.discardPile);
     this.discardPile = [];
     this.deck.push(...this.communityCards);
@@ -3113,7 +3306,7 @@ class GameTable {
     if (player.folded) return { ok: false, error: "You've folded and can't discard." };
     // NEW 13.0 (B.1 audit): no discard in pickcard/vying (the Initial
     // Reveal's card selection is its own action, revealComplete()).
-    if (this.profile === 'pickcard' || this.profile === 'vying' || this.profile === 'nopeek') { // CHANGED 13.2: + nopeek
+    if (['pickcard', 'vying', 'nopeek', 'guts'].includes(this.profile)) { // CHANGED 13.2: + nopeek; 13.3: + guts
       return { ok: false, error: 'Discard is not part of this game.' };
     }
     const isDraw = this.profile === 'draw';
@@ -3175,7 +3368,7 @@ class GameTable {
     const player = this.getPlayer(requesterId);
     if (!player) return { ok: false, error: 'Player not found.' };
     if (player.folded) return { ok: false, error: "You've folded and can't stand pat." };
-    // AUDIT 13.0 (B.1): already rejects pickcard/vying (not 'draw'). AUDIT 13.2: and nopeek.
+    // AUDIT 13.0 (B.1): already rejects pickcard/vying (not 'draw'). AUDIT 13.2: and nopeek. AUDIT 13.3: and guts.
     if (this.profile !== 'draw') {
       return { ok: false, error: 'Stand Pat is only available for the Draw profile.' };
     }
@@ -3238,10 +3431,13 @@ class GameTable {
       return { ok: false, error: 'You have no cards to declare with.' };
     }
     // CHANGED 13.0 (spec D.2): vying uses the same Declaration Rail, as is.
-    if ((this.profile !== 'stud' && this.profile !== 'vying') || this.handPhase !== 'Declare') {
+    // CHANGED 13.3 (C.5): Guts too, with In / Out only.
+    if ((this.profile !== 'stud' && this.profile !== 'vying' && this.profile !== 'guts') || this.handPhase !== 'Declare') {
       return { ok: false, error: 'Declare is only available during the Declare phase.' };
     }
-    if (value !== 'a' && value !== 'b' && value !== 'both') {
+    if (this.profile === 'guts') {
+      if (value !== 'in' && value !== 'out') return { ok: false, error: 'In Guts, declare "in" or "out".' };
+    } else if (value !== 'a' && value !== 'b' && value !== 'both') {
       return { ok: false, error: 'Declaration must be "a", "b", or "both".' };
     }
     if (player.declaration !== null) {
@@ -3274,7 +3470,7 @@ class GameTable {
     if (this.pendingClaim) return { ok: false, error: 'A claim is pending approval.' };
     // NEW 13.0 (B.1 audit): cards reach players in pickcard/vying only
     // through their own rails (pickCard()/drawCard()).
-    if (this.profile === 'pickcard' || this.profile === 'vying' || this.profile === 'nopeek') { // CHANGED 13.2: + nopeek
+    if (['pickcard', 'vying', 'nopeek', 'guts'].includes(this.profile)) { // CHANGED 13.2: + nopeek; 13.3: + guts
       return { ok: false, error: 'Dealing to players directly is not part of this game.' };
     }
     const isDraw = this.profile === 'draw';
@@ -3344,7 +3540,7 @@ class GameTable {
     if (this.pendingClaim) return { ok: false, error: 'A claim is pending approval.' };
     // NEW 13.0 (B.1 audit): cards reach players in pickcard/vying only
     // through their own rails (pickCard()/drawCard()).
-    if (this.profile === 'pickcard' || this.profile === 'vying' || this.profile === 'nopeek') { // CHANGED 13.2: + nopeek
+    if (['pickcard', 'vying', 'nopeek', 'guts'].includes(this.profile)) { // CHANGED 13.2: + nopeek; 13.3: + guts
       return { ok: false, error: 'Dealing to players directly is not part of this game.' };
     }
     const isDraw = this.profile === 'draw';
@@ -3416,7 +3612,7 @@ class GameTable {
     }
     if (this.pendingClaim) return { ok: false, error: 'A claim is pending approval.' };
     // NEW 13.0 (B.1 audit): no community cards in pickcard/vying.
-    if (this.profile === 'pickcard' || this.profile === 'vying' || this.profile === 'nopeek') { // CHANGED 13.2: + nopeek
+    if (['pickcard', 'vying', 'nopeek', 'guts'].includes(this.profile)) { // CHANGED 13.2: + nopeek; 13.3: + guts
       return { ok: false, error: 'Community cards are not part of this game.' };
     }
     const isHoldem = this.profile === 'holdem';
@@ -3821,6 +4017,14 @@ class GameTable {
     // implied by the early return above always requiring it; no longer
     // safe to assume now that the early return also admits hasKillCard-only
     // presets through.
+    // NEW 13.3 (C.4/C.6): Guts allows New Hand only in its own two
+    // moments, and always enters as a later hand of the same game (folds
+    // cleared, game snapshot kept). The Draw/Stud triggers below never apply.
+    if (this.profile === 'guts') {
+      if (!this._gutsNewHandAvailable()) return { ok: false, error: 'New Hand is not available right now.' };
+      this._enterRequestAntes(true, { newGame: false });
+      return { ok: true };
+    }
     // AUDIT 13.0 (B.1): pickcard/vying never get here -- both set
     // usesReAnteableLoop: false, rejected by the capability check above.
     // AUDIT 13.2: nopeek likewise (usesReAnteableLoop: false).
@@ -4014,7 +4218,8 @@ class GameTable {
     // number >= 1 only -- "No Cap" doesn't apply without No-Limit.
     if (key === 'anteAmount' || key === 'fixedBet') {
       const n = Number(value);
-      const min = key === 'anteAmount' ? 0 : 1;
+      // CHANGED 13.3 (Mike, Dec 16): the ante can't be $0 in Guts, 7-27 or 15-35.
+      const min = key === 'anteAmount' && this.profile !== 'guts' && this.profile !== 'vying' ? 0 : 1;
       if (!Number.isInteger(n) || n < min) {
         return { ok: false, error: `${key === 'anteAmount' ? 'Ante Amount' : 'Fixed Bet'} must be a whole number of at least ${min}.` };
       }
@@ -4027,6 +4232,13 @@ class GameTable {
     // NEW 13.1 (Part B.3): Freeze After -- 2, 3, 4, 5 stored as numbers,
     // Never as the string "never". The client's <select> sends strings,
     // so "3" is accepted and stored as the number 3.
+    // NEW 13.3 (C.1): Guts' Number of Cards -- 2 or 3, stored as a number.
+    if (key === 'cardsPerPlayer' && this.profile === 'guts') {
+      const n = Number(value);
+      if (n !== 2 && n !== 3) return { ok: false, error: 'Number of Cards must be 2 or 3.' };
+      this.gameOptions[key] = n;
+      return { ok: true };
+    }
     if (key === 'freezeAfter') {
       const v = value === 'never' ? 'never' : Number(value);
       if (!FREEZE_AFTER_VALUES.includes(v)) {
@@ -4168,6 +4380,10 @@ class GameTable {
     }
     if (this.profile === 'pickcard') {
       return { ok: false, error: 'There is no betting in Pick-a-Card.' };
+    }
+    // NEW 13.3 (C.2): no betting in Guts.
+    if (this.profile === 'guts') {
+      return { ok: false, error: 'There is no betting in Guts.' };
     }
     // NEW 13.2 (B.6): No Peek bets only in RevealBetting, and opens to
     // the (pre-selected or Dealer-chosen) opening bettor, like Stud.
@@ -4373,7 +4589,7 @@ class GameTable {
     }
     if (this.pendingClaim) return { ok: false, error: 'A claim is pending approval.' };
     // AUDIT 13.0 (B.1): already rejects pickcard/vying (vying's opener is automatic, left of the anchor).
-    // CHANGED 13.2 (B.6): also No Peek, during RevealBetting before betting opens.
+    // CHANGED 13.2 (B.6): also No Peek, during RevealBetting before betting opens. AUDIT 13.3: rejects guts.
     if (this.profile !== 'stud' && this.profile !== 'nopeek') {
       return { ok: false, error: 'Select Opening Bettor is only available for the Stud profile.' };
     }
@@ -4660,7 +4876,7 @@ class GameTable {
     if (this.profile === 'vying' || this.profile === 'nopeek') {
       return typeof this.gameOptions?.fixedBet === 'number' ? this.gameOptions.fixedBet : 0;
     }
-    // AUDIT 13.0 (B.1): pickcard never opens betting, falls to `return 0`.
+    // AUDIT 13.0 (B.1): pickcard never opens betting, falls to `return 0`. AUDIT 13.3: guts likewise.
     if (this.profile === 'holdem') {
       const bigBlind = typeof this.gameOptions?.bigBlind === 'number' ? this.gameOptions.bigBlind : 0;
       const isSmall = this.handPhase === 'PreFlopBetting' || this.handPhase === 'FlopBetting';
@@ -5208,6 +5424,11 @@ class GameTable {
       this._nopeekRevealFold(this.getPlayer(requesterId), requesterId);
       return { ok: true };
     }
+    // NEW 13.3 (C.5): in Guts you fold by declaring Out -- no Fold button,
+    // and an In player can't fold away from the match after the cards are shown.
+    if (this.profile === 'guts') {
+      return { ok: false, error: 'In Guts, you fold by declaring Out.' };
+    }
     // NEW 13.0 (spec C.2): Pick-a-Card has no Fold anywhere.
     if (this.profile === 'pickcard') {
       return { ok: false, error: 'There is no Fold in Pick-a-Card.' };
@@ -5238,7 +5459,7 @@ class GameTable {
     // StreetABetting; they must Call (pay it) or Raise. Cleared the
     // instant that action resolves (see call()/placeBet() above), so this
     // never blocks Fold for them again this street, let alone any later one.
-    // AUDIT 13.0 (B.1): Stud-only Bring-In; never applies to pickcard/vying. AUDIT 13.2: nor nopeek.
+    // AUDIT 13.0 (B.1): Stud-only Bring-In; never applies to pickcard/vying. AUDIT 13.2: nor nopeek. AUDIT 13.3: nor guts.
     if (this.profile === 'stud' && this._bringInObligationId === requesterId) {
       return { ok: false, error: "The Bring-In can't be folded -- call or raise." };
     }
@@ -5437,6 +5658,12 @@ class GameTable {
   }
 
   claimPot(requesterId, allocations, carryAmount = 0) {
+    // NEW 13.3 (C.6): after a Guts claim with losers, the pot is the next hand's.
+    // AUDIT 13.3: Carry to Next Game stays allowed in Guts (Mike, Dec 16:
+    // an uneven split's remainder carries, on top of the losers' matches).
+    if (this.profile === 'guts' && this._gutsAwaitingNewHand) {
+      return { ok: false, error: 'This pot belongs to the next hand -- the Dealer starts it with New Hand.' };
+    }
     const proposer = this.getPlayer(requesterId);
     if (!proposer) return { ok: false, error: 'Player not found.' };
     if (this.pendingClaim) return { ok: false, error: 'A claim is already pending approval.' };
@@ -5596,6 +5823,7 @@ class GameTable {
       // carry always summed to the pot being claimed), and generalizes
       // correctly when more than one pot claim happens across a hand.
       const paidOut = this.pendingClaim.allocations.reduce((sum, a) => sum + a.amount, 0);
+      const potAtClaim = this.pot; // NEW 13.3 (C.6): the Guts match is the whole pot as it stood
       this.pot -= paidOut;
 
       // NEW 9.0 (§6.10): multi-pot mode -- mark just this one pot
@@ -5623,6 +5851,12 @@ class GameTable {
         allPotsResolved = this.pots.every((p) => p.claimed);
       }
 
+      // NEW 13.3 (C.6): Guts losers match the pot now; with losers the game
+      // goes on -- stay at Showdown (not idle) and wait for New Hand.
+      if (allPotsResolved && this.profile === 'guts' && this._gutsSettleLosers(potAtClaim, this.pendingClaim.allocations)) {
+        this.pendingClaim = null;
+        return { ok: true };
+      }
       if (allPotsResolved) {
         this.bettingOpen = false;
         this.currentBetToCall = 0;
@@ -5662,7 +5896,7 @@ class GameTable {
         // reflect what's been dealt.
         // AUDIT 13.0 (B.1/B.3): Hold'em only, unchanged -- never true for
         // pickcard/vying. Show All is a separate mechanism (showAll()).
-        // AUDIT 13.2: no Rabbit Hunt in nopeek either (spec B.1).
+        // AUDIT 13.2: no Rabbit Hunt in nopeek either (spec B.1). AUDIT 13.3: nor in guts.
         const isEarlyClaimBeforeRiver = this.profile === 'holdem' && this.communityCards.length < 5;
         this.rabbitHuntAvailable = isEarlyClaimBeforeRiver;
         // CHANGED 10.1 (the-cut-spec_v10-1.md §8.3 defect 11): queued
@@ -5958,7 +6192,12 @@ class GameTable {
       // NEW 13.0 (spec B.1 Standing Convention): every new gate, computed
       // here, read directly by the client.
       showAllAvailable: this._showAllAvailable(),
-      cardsHiddenFromOwner: this.cardsHiddenFromOwner, // BUILDFIX 13.2: client hides Show Cards on this, not on profile
+      cardsHiddenFromOwner: this.cardsHiddenFromOwner,
+      // NEW 13.3 (A.2 / C.7, Standing Convention)
+      waitingOnDealer: this._waitingOnDealer(),
+      newHandAvailable: this.profile === 'guts' ? this._gutsNewHandAvailable() : null,
+      gutsCoveragePot: this.profile === 'guts' ? this.gutsCoveragePot : null,
+      gutsLosers: this.profile === 'guts' ? this.gutsLosers : [], // BUILDFIX 13.2: client hides Show Cards on this, not on profile
       gameChoiceSeq: this.gameChoiceSeq, // NEW 13.1 (Part D.1)
       // NEW 13.2 (B.7, Standing Convention): No Peek's gates, server-computed.
       revealTurnPlayerId: this.revealTurnPlayerId,
@@ -6127,6 +6366,12 @@ class GameTable {
         // the chosen cards simply turn face up once everyone is done.
         frozen: p.frozen,
         consecutivePasses: p.consecutivePasses, // NEW 13.2 (A.4): public -- passing is public
+        // NEW 13.3 (C.3/C.5/C.6): Guts. Out of the game ("Can't Cover"), the
+        // match just paid (public), and whether they've declared -- never
+        // the In/Out choice itself, which stays redacted like `declaration`.
+        gutsNotCovered: this.profile === 'guts' ? !!p.gutsNotCovered : false,
+        gutsMatchOwed: this.profile === 'guts' ? this.gutsLosers.find((l) => l.playerId === p.id)?.match ?? 0 : 0,
+        hasDeclared: p.declaration !== null,
         faceDownCount: this.profile === 'nopeek' ? this._faceDownCount(p) : null, // NEW 13.2 (B.7): a count, never identities
         revealDone: p.revealDone,
         eligibleToDraw: this.profile === 'vying' ? this._isEligibleToDraw(p) : false,

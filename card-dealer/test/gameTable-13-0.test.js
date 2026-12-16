@@ -67,7 +67,8 @@ test('13.0 E.1: every game-choices.json entry has a valid menuGroup', () => {
   }
 });
 
-test('13.0 E.1: existing entries keep their 12.x groups; Home Game Favorites holds 7-27, 15-35, Pick-a-Card in that order', () => {
+// CHANGED 13.3: Guts is third (spec 13.0 A.2 reserved that slot).
+test('13.0 E.1: existing entries keep their 12.x groups; Home Game Favorites holds 7-27, 15-35, Guts, Pick-a-Card in that order', () => {
   const byId = Object.fromEntries(GAME_CHOICES.map((g) => [g.id, g.menuGroup]));
   assert.strictEqual(byId['draw-5card'], 'draw');
   assert.strictEqual(byId['stud-5card'], 'stud');
@@ -75,7 +76,7 @@ test('13.0 E.1: existing entries keep their 12.x groups; Home Game Favorites hol
   for (const g of GAME_CHOICES.filter((x) => x.id.startsWith('stud-7card-'))) assert.strictEqual(g.menuGroup, 'stud-variants'); // (13.2's No Peek included)
   for (const g of GAME_CHOICES.filter((x) => x.profile === 'holdem')) assert.strictEqual(g.menuGroup, 'holdem');
   const home = GAME_CHOICES.filter((g) => g.menuGroup === 'home-favorites').map((g) => g.id);
-  assert.deepStrictEqual(home, ['home-7-27', 'home-15-35', 'home-pick-a-card']);
+  assert.deepStrictEqual(home, ['home-7-27', 'home-15-35', 'home-guts', 'home-pick-a-card']);
 });
 
 test('13.0 E.1: the client groups Select by menuGroup alone, with Home Game Favorites last', () => {
@@ -352,7 +353,9 @@ test('13.0 E.10: server rejects fixedBet < 1, raiseCap < 1 / No Cap, anteAmount 
   assert.strictEqual(room.setGameOption('p1', 'raiseCap', 0).ok, false);
   assert.strictEqual(room.setGameOption('p1', 'raiseCap', 'no-cap').ok, false);
   assert.strictEqual(room.setGameOption('p1', 'anteAmount', -1).ok, false);
-  assert.ok(room.setGameOption('p1', 'anteAmount', 0).ok);
+  // CHANGED 13.3 (Mike): the ante can't be $0 in 7-27 / 15-35 (or Guts).
+  assert.strictEqual(room.setGameOption('p1', 'anteAmount', 0).ok, false);
+  assert.ok(room.setGameOption('p1', 'anteAmount', 1).ok);
   assert.ok(room.setGameOption('p1', 'fixedBet', 3).ok);
   assert.strictEqual(room.setGameOption('p1', 'overUnder', 'something-else').ok, false);
   assert.ok(room.setGameOption('p1', 'overUnder', 'under-trumps').ok);

@@ -84,6 +84,7 @@
     // works the same way for every viewer, Dealer or not.
     lastSeenGameChoiceSeq: undefined, // CHANGED 13.1 (D.1), was lastSeenGameChoiceId (12.6 Part D): baseline set on first observation, not treated as a change
     pendingRestoreRecompute: false, // NEW 13.1 (Part F): re-run pushComputedBets() once the restored defaults arrive
+    dealerWaitSince: null, // NEW 13.3 (A.2): when this client first saw waitingOnDealer go true
     wasShowingTurnActions: false, // NEW 5.1 (bug fix) -- edge-triggered Bet/Raise box clearing; see renderBettingRail
     myReconnectCode: null, // NEW 11.0 (Part D) -- this Player's own code, shown so they don't have to ask the Host for it
     isReconnect: false, // NEW 11.2 (Fix 6) -- set from the 'joined' message's own field
@@ -1008,6 +1009,16 @@
       Showdown: '♣♥ SHOWDOWN ♦♠',
       CycleComplete: "THE CUT \u2013 Dealer's Choice",
     },
+    // NEW 13.3 (C.4): Guts. A Showdown with losers shows who matched
+    // instead (phaseBannerText()).
+    guts: {
+      PreGame: "THE CUT \u2013 Dealer's Choice",
+      RequestAntes: 'Pay Antes',
+      OpeningDeal: 'Opening Deal',
+      Declare: 'Declaration',
+      Showdown: '♣♥ SHOWDOWN ♦♠',
+      CycleComplete: "THE CUT \u2013 Dealer's Choice",
+    },
     // NEW 13.2 (B.4): 7-Card No Peek. {r} = the server's revealRoundNumber.
     nopeek: {
       PreGame: "THE CUT \u2013 Dealer's Choice",
@@ -1057,11 +1068,16 @@
   }
 
   function phaseBannerText(gameTable) {
+    // NEW 13.3 (C.6): "Losers Match the Pot: Ann $12, Carl $12." -- the
+    // server's gutsLosers (the matches it just collected).
+    if (gameTable.profile === 'guts' && gameTable.handPhase === 'Showdown' && (gameTable.gutsLosers || []).length > 0) {
+      return `Losers Match the Pot: ${gameTable.gutsLosers.map((l) => `${l.name} $${l.match}`).join(', ')}.`;
+    }
     // NEW 7.0: with a Stud Game Choice active, gameTable.finalStreet is real
     // ('D' or 'E'); before any Game Choice is selected, it's still the
     // constructor default and never actually looked up (handPhase stays
     // 'PreGame' the whole time, caught by the fallback below either way).
-    // AUDIT 13.2: nopeek has its own PHASE_BANNER_TEXT entry (not the Stud tables).
+    // AUDIT 13.2: nopeek has its own PHASE_BANNER_TEXT entry (not the Stud tables). AUDIT 13.3: so does guts.
     const table = gameTable.profile === 'stud' ? PHASE_BANNER_TEXT[gameTable.finalStreet === 'D' ? 'stud5' : 'stud7'] : PHASE_BANNER_TEXT[gameTable.profile];
     if (table && table[gameTable.handPhase]) {
       return table[gameTable.handPhase]
@@ -1584,13 +1600,14 @@
 
   // NEW 8.1 (§5.11), GENERALIZED 8.2 -- generic 'a'/'b' values now, not
   // literal 'high'/'low' (Chicago's split was never actually High/Low).
+  // CHANGED 13.3 (C.5): the value comes from the button (Guts sends 'in'/'out').
   el.btnDeclareA.addEventListener('click', () => {
     hideTableError();
-    send('declare', { value: 'a' });
+    send('declare', { value: el.btnDeclareA.dataset.value || 'a' });
   });
   el.btnDeclareB.addEventListener('click', () => {
     hideTableError();
-    send('declare', { value: 'b' });
+    send('declare', { value: el.btnDeclareB.dataset.value || 'b' });
   });
   el.btnDeclareBoth.addEventListener('click', () => {
     hideTableError();
@@ -2675,6 +2692,28 @@
     el.gameTableCodeDisplay.textContent = state.gameTableCode;
   }
 
+  /**
+   * NEW 13.3 (A.2): the Dealer's "D" blinks once play has waited on the
+   * Dealer for 10 seconds in a row. WHETHER play is waiting is the
+   * server's `waitingOnDealer` (Standing Convention); only the 10-second
+   * timer runs here. It starts the first time this client sees the flag
+   * go true and resets when it goes false. The blink itself is CSS on
+   * #seats (.seats--dealer-wait), so seat rebuilds never restart it; a
+   * steady reversed "D" replaces it under prefers-reduced-motion.
+   */
+  const DEALER_WAIT_BLINK_MS = 10000;
+  function updateDealerWaitBlink() {
+    const waiting = !!state.lastGameTable?.waitingOnDealer;
+    if (!waiting) {
+      state.dealerWaitSince = null;
+    } else if (state.dealerWaitSince == null) {
+      state.dealerWaitSince = Date.now();
+    }
+    const blink = waiting && Date.now() - state.dealerWaitSince >= DEALER_WAIT_BLINK_MS;
+    el.seats.classList.toggle('seats--dealer-wait', blink);
+  }
+  setInterval(updateDealerWaitBlink, 500);
+
   function renderGameTable(gameTable) {
     el.deckCount.textContent = gameTable.deckCount;
 
@@ -2697,6 +2736,7 @@
     renderTableNotice(gameTable, me);
     renderInactivityWarning(gameTable); // NEW 11.0 (Part H.2)
     renderTableOwnerControls(gameTable);
+    updateDealerWaitBlink(); // NEW 13.3 (A.2)
   }
 
   /** v3.3: rename permission belongs to the gameTable's original creator, not the current Dealer (spec §4.6). */
@@ -2862,6 +2902,9 @@
     freezeAfter: [2, 3, 4, 5, 'never'],
     // REMOVED 13.1 (B.1): naturalsWin.
     flipUntil: ['tie-or-best', 'best'], // NEW 13.2 (B.1)
+    // NEW 13.3 (C.1): Guts' Number of Cards. Only Guts shows cardsPerPlayer
+    // (every other game keeps it in hiddenOptions, never rendered).
+    cardsPerPlayer: [2, 3],
   };
 
   /** NEW 13.0 (spec C.1/D.1): dropdown text for the new games' options, per stored value. */
@@ -2875,7 +2918,8 @@
     // CHANGED 13.1 (A.2): "Mucked" -> "Mucked on Fold". REMOVED 13.1 (B.1): naturalsWin.
     foldedHands: { muck: 'Mucked on Fold', leave: 'Left on Table' },
     // NEW 13.1 (B.3)
-    freezeAfter: { 2: '2 Skipped Draws', 3: '3 Skipped Draws', 4: '4 Skipped Draws', 5: '5 Skipped Draws', never: 'Never Freeze' },
+    // CHANGED 13.3 (A.1): Skipped renamed to Passed (display only).
+    freezeAfter: { 2: '2 Passed Draws', 3: '3 Passed Draws', 4: '4 Passed Draws', 5: '5 Passed Draws', never: 'Never Freeze' },
     // NEW 13.2 (B.1)
     flipUntil: { 'tie-or-best': 'Tie or Have Best Hand', best: 'Have Best Hand' },
   };
@@ -3002,8 +3046,11 @@
     const wrap = document.createElement('div');
     wrap.className = 'option-field' + (opts.wide ? ' option-field--wide' : '');
     const label = document.createElement('label');
-    label.textContent = optionDisplayLabel(key);
+    label.textContent = opts.label || optionDisplayLabel(key); // CHANGED 13.3: per-game label override (Guts' "Initial Ante")
     wrap.appendChild(label);
+    // CHANGED 13.3 (Mike): the ante can't be $0 in Guts, 7-27 or 15-35.
+    const numberConstraint =
+      key === 'anteAmount' && (gameTable.profile === 'guts' || gameTable.profile === 'vying') ? { min: 1 } : OPTION_NUMBER_CONSTRAINTS[key];
 
     let input;
     if (ENUM_OPTION_VALUES[key]) {
@@ -3020,7 +3067,8 @@
         hideTableError();
         // NEW 13.1 (B.3): a <select> always yields a string; Freeze After
         // stores 2-5 as numbers, so convert back before sending.
-        const sendValue = key === 'freezeAfter' && input.value !== 'never' ? Number(input.value) : input.value;
+        // CHANGED 13.3: Guts' Number of Cards is numeric too.
+        const sendValue = (key === 'freezeAfter' && input.value !== 'never') || key === 'cardsPerPlayer' ? Number(input.value) : input.value;
         send('setGameOption', { key, value: sendValue });
         if (opts.onCommitAlso) opts.onCommitAlso(input.value);
       });
@@ -3030,8 +3078,8 @@
       input.type = typeof value === 'number' ? 'number' : 'text';
       // NEW 9.1: raiseCap's "no-cap" stored value displays as "No Cap".
       input.value = key === 'raiseCap' && value === 'no-cap' ? 'No Cap' : Array.isArray(value) ? value.join(',') : value;
-      if (OPTION_NUMBER_CONSTRAINTS[key]) {
-        const c = OPTION_NUMBER_CONSTRAINTS[key];
+      if (numberConstraint) {
+        const c = numberConstraint;
         if (c.min !== undefined) input.min = c.min;
         if (c.max !== undefined) input.max = c.max;
       }
@@ -3051,8 +3099,8 @@
         // actually gets sent, so typing -3 resolves to the real
         // minimum the moment it's committed, rather than the display
         // and the server's stored value silently disagreeing.
-        if (OPTION_NUMBER_CONSTRAINTS[key] && input.type === 'number' && raw !== '') {
-          const c = OPTION_NUMBER_CONSTRAINTS[key];
+        if (numberConstraint && input.type === 'number' && raw !== '') {
+          const c = numberConstraint;
           let n = Number(raw);
           if (Number.isNaN(n)) n = c.min ?? 0;
           if (c.min !== undefined) n = Math.max(c.min, n);
@@ -3177,7 +3225,7 @@
    * moment this fires from the dropdown's own change handler.
    */
   function pushComputedBets(gameTable, sourceValueOverride, structureOverride) {
-    // AUDIT 13.2: nopeek likewise (single stored fixedBet).
+    // AUDIT 13.2: nopeek likewise (single stored fixedBet). AUDIT 13.3: guts has no betting at all.
     // AUDIT 13.0 (B.1): pickcard/vying have no COMPUTED_BET_SOURCE entry
     // (vying's one bet amount is its own stored fixedBet), so this
     // returns immediately for both.
@@ -3259,7 +3307,7 @@
 
     if (
       state.gameOptionsEditorFor !== gameTable.gameChoiceId &&
-      (gameTable.profile === 'vying' || gameTable.profile === 'pickcard' || gameTable.profile === 'nopeek') // CHANGED 13.2: + nopeek
+      ['vying', 'pickcard', 'nopeek', 'guts'].includes(gameTable.profile) // CHANGED 13.2: + nopeek; 13.3: + guts
     ) {
       state.gameOptionsEditorFor = gameTable.gameChoiceId;
       buildNewGameOptionsFields(gameTable, editable, has);
@@ -3425,6 +3473,9 @@
     // layout (Raise Cap; Ante Amount + Fixed Bet); its game row is Flip
     // Cards Until and Folded Hands.
     const isVying = gameTable.profile === 'vying' || gameTable.profile === 'nopeek';
+    // NEW 13.3 (C.1): Guts -- Limits empty; Antes & Bets: Initial Ante;
+    // game row: Number of Cards.
+    const isGuts = gameTable.profile === 'guts';
     const present = (key) => has(key) && gameTable.gameOptions[key] !== undefined;
 
     el.optionsLimitsFields.innerHTML = '';
@@ -3440,7 +3491,9 @@
     el.optionsBigBetField = null;
     el.optionsComputedSmallBet = null;
     el.optionsComputedBigBet = null;
-    if (present('anteAmount')) el.optionsAntesFields.appendChild(buildOptionField(gameTable, 'anteAmount', editable));
+    if (present('anteAmount')) {
+      el.optionsAntesFields.appendChild(buildOptionField(gameTable, 'anteAmount', editable, isGuts ? { label: 'Initial Ante' } : {}));
+    }
     if (isVying && present('fixedBet')) el.optionsAntesFields.appendChild(buildOptionField(gameTable, 'fixedBet', editable));
 
     el.optionsLowhandRow.innerHTML = '';
@@ -3456,8 +3509,9 @@
           : ['reveal'];
     const grid = document.createElement('div');
     grid.className = 'options-field-grid';
+    if (isGuts) gameKeys.splice(0, gameKeys.length, 'cardsPerPlayer');
     for (const key of gameKeys) {
-      if (present(key)) grid.appendChild(buildOptionField(gameTable, key, editable));
+      if (present(key)) grid.appendChild(buildOptionField(gameTable, key, editable, key === 'cardsPerPlayer' && isGuts ? { label: 'Number of Cards' } : {}));
     }
     if (grid.childElementCount > 0) el.optionsWildcardRow.appendChild(grid);
   }
@@ -3850,6 +3904,7 @@
       !!me &&
       isPhaseGatedProfile(gameTable.profile) &&
       gameTable.profile !== 'pickcard' &&
+      gameTable.profile !== 'guts' && // NEW 13.3: fold in Guts by declaring Out
       (gameTable.handPhase === 'Showdown' || gameTable.handPhase === 'Declare') &&
       !me.folded &&
       !me.sittingOut;
@@ -3885,7 +3940,7 @@
     // CHANGED 13.0 (spec D.2): vying uses the same Declaration Rail. AUDIT 13.2: nopeek has no Declaration.
     const showDeclareAction =
       !!me &&
-      (gameTable.profile === 'stud' || gameTable.profile === 'vying') &&
+      (gameTable.profile === 'stud' || gameTable.profile === 'vying' || gameTable.profile === 'guts') && // CHANGED 13.3: + guts (In / Out)
       gameTable.handPhase === 'Declare' &&
       me.isHandParticipant &&
       me.declaration === null;
@@ -3957,7 +4012,7 @@
       // label ("bring in"/"Bring In" instead of "current bet"/"Current
       // Bet", cased to match whichever format is active) -- same
       // underlying value either way, no other change.
-      const bringInActive = gameTable.profile === 'stud' && gameTable.bringInObligationId; // AUDIT 13.2: no Bring-In in nopeek
+      const bringInActive = gameTable.profile === 'stud' && gameTable.bringInObligationId; // AUDIT 13.2/13.3: no Bring-In in nopeek or guts
       const asideLabel = bringInActive ? 'bring in' : 'current bet';
       const asideLabelTitleCase = bringInActive ? 'Bring In' : 'Current Bet';
       const toYou = me ? Math.max(0, gameTable.currentBetToCall - me.currentBet) : 0;
@@ -4350,6 +4405,17 @@
       el.btnDeclareA.title = `Declare ${declareOptions?.a || 'A'}`;
       el.btnDeclareB.textContent = declareOptions?.b || 'B';
       el.btnDeclareB.title = `Declare ${declareOptions?.b || 'B'}`;
+      // NEW 13.3 (C.5): Guts declares In or Out -- no "Both".
+      const isGuts = gameTable.profile === 'guts';
+      el.btnDeclareA.dataset.value = isGuts ? 'in' : 'a';
+      el.btnDeclareB.dataset.value = isGuts ? 'out' : 'b';
+      el.btnDeclareBoth.hidden = isGuts;
+      if (isGuts) {
+        el.btnDeclareA.textContent = 'In';
+        el.btnDeclareA.title = 'Declare In -- if you lose, you match the pot';
+        el.btnDeclareB.textContent = 'Out';
+        el.btnDeclareB.title = 'Declare Out -- fold this hand';
+      }
     }
 
     // NEW 13.0 (spec C.2): Pick-a-Card Drawing Rail. Range from the
@@ -4671,9 +4737,9 @@
       info.appendChild(allInBadge);
     }
     // NEW 13.0 (spec D.4): Frozen -- skipped by the Drawing Rail for the rest of the hand.
-    // CHANGED 13.2 (A.4): one badge in the Frozen spot -- "Skipped 1 of 3",
-    // "Skipped 2 of 3", then "Frozen" at the Freeze After threshold
-    // ("Skipped N" with Never Freeze). The count is the server's own
+    // CHANGED 13.2 (A.4): one badge in the Frozen spot -- "Passed 1 of 3",
+    // "Passed 2 of 3", then "Frozen" at the Freeze After threshold
+    // ("Passed N" with Never Freeze -- 13.3 A.1 wording). The count is the server's own
     // consecutivePasses (skips in a row); hidden at 0, so it goes away
     // when the player draws.
     if (gameTable.profile === 'vying' && (player.frozen || (player.consecutivePasses || 0) > 0)) {
@@ -4681,15 +4747,23 @@
       frozenBadge.className = 'seat-frozen-badge';
       const freezeAfter = gameTable.gameOptions?.freezeAfter;
       if (player.frozen) {
-        frozenBadge.title = `${player.name} skipped ${player.consecutivePasses} draws in a row and takes no more cards this hand`;
+        frozenBadge.title = `${player.name} passed ${player.consecutivePasses} draws in a row and takes no more cards this hand`;
         frozenBadge.textContent = 'Frozen';
       } else {
         frozenBadge.classList.add('seat-frozen-badge--skipped');
-        frozenBadge.title = `${player.name} has skipped ${player.consecutivePasses} draw${player.consecutivePasses === 1 ? '' : 's'} in a row`;
+        frozenBadge.title = `${player.name} has passed ${player.consecutivePasses} draw${player.consecutivePasses === 1 ? '' : 's'} in a row`;
         frozenBadge.textContent =
-          freezeAfter === 'never' ? `Skipped ${player.consecutivePasses}` : `Skipped ${player.consecutivePasses} of ${freezeAfter}`;
+          freezeAfter === 'never' ? `Passed ${player.consecutivePasses}` : `Passed ${player.consecutivePasses} of ${freezeAfter}`;
       }
       info.appendChild(frozenBadge);
+    }
+    // NEW 13.3 (C.3): out of this game of Guts -- couldn't cover the pot.
+    if (gameTable.profile === 'guts' && player.gutsNotCovered && !gameTable.idle) {
+      const coverBadge = document.createElement('span');
+      coverBadge.className = 'seat-lost-pot-badge';
+      coverBadge.title = `${player.name} couldn't cover the pot and is out of the rest of this game`;
+      coverBadge.textContent = "Can't Cover";
+      info.appendChild(coverBadge);
     }
     // NEW 13.0 (spec D.3): "Revealed ✓" -- only that the player has
     // finished choosing, never which card.
@@ -4878,10 +4952,15 @@
     declareEl.className = 'seat-declaration';
     if (player.declaration) {
       const declareOptions = gameTable.gameOptions?.declareOptions;
-      const captionMap = { a: declareOptions?.a, b: declareOptions?.b, both: 'Both' };
+      const captionMap = { a: declareOptions?.a, b: declareOptions?.b, both: 'Both', in: 'In', out: 'Out' }; // 13.3: + Guts
       const caption = captionMap[player.declaration] || player.declaration;
       declareEl.textContent = `Declared: ${caption}`;
       declareEl.title = `${player.name} declared "${caption}"`;
+    }
+    // NEW 13.3 (C.5): Guts -- others see only that a player has declared.
+    if (!player.declaration && gameTable.profile === 'guts' && gameTable.handPhase === 'Declare' && player.hasDeclared) {
+      declareEl.textContent = 'Declared \u2713';
+      declareEl.title = `${player.name} has declared`;
     }
 
     seat.append(info, buyin, handEl, muckEl, declareEl);
@@ -5349,7 +5428,7 @@
 
   /** Pre-5.0 flexible-toolbox model -- now only reachable when no Game Choice is active at all, since Draw, Hold'em, and (NEW 7.0) Stud all run their own phase-gated rail. Kept for that edge case and any future profile that doesn't adopt the phase machine. */
   function renderFlexibleToolboxRail(gameTable) {
-    // AUDIT 13.2: nopeek too (it has a RAIL_TABLES entry).
+    // AUDIT 13.2: nopeek too (it has a RAIL_TABLES entry). AUDIT 13.3: guts too.
     // AUDIT 13.0 (B.1): pickcard/vying never reach this function -- both
     // have RAIL_TABLES entries, so renderDealerRail() routes them to
     // renderPhaseGatedRail(). Their two new groups are hidden here anyway.

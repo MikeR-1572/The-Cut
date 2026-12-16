@@ -71,6 +71,7 @@ function createPlayer(id, name, isFirst) {
     frozen: false, // true once consecutivePasses reaches 2 -- skipped by the Drawing Rail for the rest of the hand
     revealDone: false, // Initial Reveal: clicked Reveal Complete (public -- "Revealed ✓")
     revealSelection: null, // Initial Reveal: the card ids chosen -- PRIVATE, never sent in toRedactedState
+    gutsNotCovered: false, // NEW 13.3 (C.3): couldn't cover the pot -- out for the rest of this game of Guts
     totalContributedThisHand: 0, // NEW 9.0 (§6.10) -- running total of everything this player has put into the pot this hand (antes/blinds/bets/calls/raises/all-ins). Resets to 0 at every RequestAntes entry.
   };
 }

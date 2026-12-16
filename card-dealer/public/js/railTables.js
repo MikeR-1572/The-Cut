@@ -311,6 +311,27 @@
         return {}; // PreGame, Reveal, RevealBetting (open), Showdown, CycleComplete
       },
     },
+
+    /**
+     * NEW 13.3 (the-cut-spec_v13-3.md C.4/C.6): Guts. Deal 2 or 3 (Number
+     * of Cards) during RequestAntes (inactive) and OpeningDeal. No betting.
+     * New Hand at Showdown only when the server says it's the way forward
+     * (newHandAvailable: losers have matched, or nobody declared In).
+     */
+    guts: {
+      phaseView(gameTable) {
+        const phase = gameTable.handPhase;
+        const count = gameTable.gameOptions?.cardsPerPlayer === 3 ? 3 : 2;
+        if (phase === 'RequestAntes') {
+          return { deal: { visible: true, active: false, count, title: 'Waiting for every player in the hand to pay' } };
+        }
+        if (phase === 'OpeningDeal') {
+          return { deal: { visible: true, active: true, count, title: 'Deal the cards, face down, to every player who can cover the pot' } };
+        }
+        if (phase === 'Showdown') return { newHand: !!gameTable.newHandAvailable };
+        return {}; // PreGame, Declare, CycleComplete
+      },
+    },
   };
 
   window.RAIL_TABLES = RAIL_TABLES;

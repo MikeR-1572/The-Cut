@@ -4775,10 +4775,11 @@
       info.appendChild(revealDoneBadge);
     }
     if (player.folded) {
+      const isGuts = gameTable.profile === 'guts'; // CHANGED 13.4: Guts says "Out" (Mike, 13.3 test)
       const foldedBadge = document.createElement('span');
       foldedBadge.className = 'seat-folded-badge';
-      foldedBadge.title = `${player.name} has folded this round`;
-      foldedBadge.textContent = 'Folded';
+      foldedBadge.title = isGuts ? `${player.name} is out this hand` : `${player.name} has folded this round`;
+      foldedBadge.textContent = isGuts ? 'Out' : 'Folded';
       info.appendChild(foldedBadge);
     }
     if (lostASidePot) {

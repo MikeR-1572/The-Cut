@@ -578,7 +578,7 @@
     "menuGroup": "home-favorites",
     "reAnteable": true,
     "description": "Guts - Are you In or Out? Losers match the pot",
-    "rules": "DRAFT (Dev) -- Mike to replace.\n\nEach player who can cover the pot antes, and is dealt 2 or 3 cards face down (see Game Options).\n\nEveryone declares In or Out at the same time. The In players show their cards, and the best hand takes the pot (split pots allowed).\n\nEvery In player who wins nothing must match the pot, and another hand is dealt. The game ends when every In player shares the pot. If nobody is In, the hand is dealt again.\n\nTo be dealt in, a player must be able to match the pot if they lose. If fewer than 2 players can, the game ends and the pot carries to the next game.",
+    "rules": "Guts\n\nSummary\nGuts is a multi-round game where players look at their cards and decide if they are \"in\" or \"out\". Players who are \"out\" are only out for that round. Players who are \"in\" reveal their cards and the high hand wins the pot. Players who were \"in\", but didn't win, must match the pot for the next round. \n\nDetails\n* Players pay an ante for the first hand only\n* Players are dealt 2 or 3 cards face down (depending on Game Options).\n* Players look at their cards and secretly declare if they are \"in\" or \"out\"\n* When all players have declared, players that are \"in\" reveal their cards.\n* High hand(s) win(split) the pot\n* All losing hands must match the pot for the next round\n\nEnd of Game\nThe game ends when every player who is \"in\" shares the pot. If no one is \"in\", the cards are dealt again. A player who can't match the pot sits out the rest of the game.\n\nHigh Hand\nFor 2 card Guts the hierarchy is:\n* Pair\n* High Card\n\nFor 3 card Guts the hierarchy is:\n* Straight Flush\n* Three of a Kind\n* Straight\n* Flush\n* Pair\n* High Card",
     "hiddenOptions": {
       "anteType": "flat"
     },
@@ -594,7 +594,7 @@
     "profile": "pickcard",
     "menuGroup": "home-favorites",
     "description": "Pick-a-Card - Draw a card from the deck. High card wins!",
-    "rules": "There is no deal. After antes, each player in turn picks a position in the deck (1 is the top card) and receives the card at that position.\n\nThe Reveal option sets whether each card is turned face up when drawn, or all cards are turned up together once the last player has drawn.\n\nHigh card wins. There is no betting.",
+    "rules": "Pick-a-Card\n\nEach player picks a card from the deck.\n\nHigh Card Wins",
     "hiddenOptions": {
       "anteType": "flat"
     },
